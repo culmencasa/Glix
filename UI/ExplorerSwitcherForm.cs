@@ -27,40 +27,56 @@ internal sealed class ExplorerSwitcherForm : Form
     private const int PreviewTop = 36;
     private const int PreviewHeight = 148;
     private const int TileRadius = 10;
+    private const int ScrollBarWidth = 12;
+    private const int AnchorGap = 8;
+    private const int MinVisibleRows = 1;
+    private const int MaxVisibleRows = 4;
+    private const int ThumbnailRetentionMs = 8000;
 
     private static readonly Color PanelColor = Color.FromArgb(21, 28, 44);
     private static readonly Color PanelBorderColor = Color.FromArgb(44, 55, 75);
     private static readonly Color TileColor = Color.FromArgb(27, 36, 54);
     private static readonly Color TileHoverColor = Color.FromArgb(34, 45, 68);
+    private static readonly Color TilePressedColor = Color.FromArgb(52, 88, 152);
     private static readonly Color FocusColor = Color.FromArgb(76, 141, 255);
     private static readonly Color TextColor = Color.FromArgb(242, 244, 248);
     private static readonly Color SubTextColor = Color.FromArgb(138, 148, 166);
     private static readonly Color CloseTextColor = Color.FromArgb(205, 210, 220);
     private static readonly Color CloseHoverColor = Color.FromArgb(232, 17, 35);
 
+    private static readonly (string Text, bool IsKey)[] FooterFirstRow =
+    {
+        ("Tab", true), ("切换焦点", false), ("shift+tab", true), ("反向切换", false), ("Enter", true), ("切换窗口", false)
+    };
+
     private readonly Font _tileFont = new Font("Segoe UI", 9f, FontStyle.Bold);
     private readonly Font _hintFont = new Font("Segoe UI", 8f);
     private readonly CancellationTokenSource _loadCancellation = new CancellationTokenSource();
     private readonly System.Windows.Forms.Timer _loadTimer = new System.Windows.Forms.Timer();
+    private readonly System.Windows.Forms.Timer _thumbnailTimer = new System.Windows.Forms.Timer();
     private readonly List<SwitcherTile> _tiles = new List<SwitcherTile>();
     private readonly List<IntPtr> _thumbnails = new List<IntPtr>();
     private readonly Dictionary<IntPtr, Bitmap> _icons;
     private readonly Panel _tilePanel = new Panel();
+    private readonly ThinScrollBar _scrollBar = new ThinScrollBar(PanelColor);
     private IReadOnlyList<ExplorerWindow> _windows;
     private Bitmap _folderIcon;
     private Thread? _loadThread;
     private Dictionary<IntPtr, Bitmap>? _pendingIcons;
     private Bitmap? _pendingFolderIcon;
     private IReadOnlyList<ExplorerWindow>? _pendingWindows;
-    private List<IntPtr>? _pendingThumbnails;
     private volatile bool _loadReady;
     private bool _disposed;
     private int _tileWidth = TileWidth;
     private int _columns = 1;
     private int _rows = 1;
+    private int _visibleRows = 1;
+    private int _scrollOffset;
     private int _selectedIndex = -1;
     private IntPtr _windowHandle;
     private IntPtr _previousForeground;
+    private Rectangle _targetPosition;
+    private PlacementContext _placement;
 
     #endregion
 
@@ -80,7 +96,6 @@ internal sealed class ExplorerSwitcherForm : Form
         StartPosition = FormStartPosition.Manual;
         ShowInTaskbar = false;
         BackColor = PanelColor;
-        Opacity = 0.92;
         Text = string.Empty;
         Icon = AppIcon.Create();
         DoubleBuffered = true;
@@ -88,10 +103,12 @@ internal sealed class ExplorerSwitcherForm : Form
 
         Click += OnBackdropClicked;
         _tilePanel.Click += OnBackdropClicked;
-        _tilePanel.Scroll += OnTilePanelScroll;
+        _tilePanel.MouseWheel += OnTilePanelMouseWheel;
+        _scrollBar.ValueChanged += OnScrollBarValueChanged;
         Controls.Add(_tilePanel);
+        Controls.Add(_scrollBar);
 
-        BuildLayout();
+        BuildLayout(MinVisibleRows);
 
         // 先创建句柄，使首次显示无需等待外壳图标与 DWM 初始化。
         CreateControl();
@@ -100,6 +117,9 @@ internal sealed class ExplorerSwitcherForm : Form
         _loadTimer.Interval = 30;
         _loadTimer.Tick += OnLoadTimerTick;
         _loadTimer.Start();
+
+        _thumbnailTimer.Interval = ThumbnailRetentionMs;
+        _thumbnailTimer.Tick += OnThumbnailTimerTick;
 
         StartIconLoad(windows);
     }
@@ -114,16 +134,9 @@ internal sealed class ExplorerSwitcherForm : Form
     /// <param name="windows">新的资源管理器窗口列表。</param>
     public void Update(IReadOnlyList<ExplorerWindow> windows)
     {
+        _thumbnailTimer.Stop();
         UnregisterThumbnails();
         _windows = windows;
-
-        foreach (SwitcherTile tile in _tiles)
-        {
-            _tilePanel.Controls.Remove(tile);
-            tile.Dispose();
-        }
-
-        _tiles.Clear();
 
         foreach (Bitmap icon in _icons.Values)
         {
@@ -139,15 +152,15 @@ internal sealed class ExplorerSwitcherForm : Form
             _icons[pair.Key] = pair.Value;
         }
 
-        BuildLayout();
-        RegisterThumbnails();
+        BuildLayout(_visibleRows);
     }
 
     /// <summary>
     /// 将切换器显示在触发按钮下方并显示。
     /// </summary>
     /// <param name="anchor">按钮的屏幕矩形，为空时居中显示。</param>
-    public void Present(Rectangle anchor)
+    /// <param name="hostWindow">按钮所属窗口的句柄，用于确定目标显示器的缩放比例。</param>
+    public void Present(Rectangle anchor, IntPtr hostWindow)
     {
         IntPtr foreground = NativeMethods.GetForegroundWindow();
         if (foreground != _windowHandle)
@@ -155,23 +168,38 @@ internal sealed class ExplorerSwitcherForm : Form
             _previousForeground = foreground;
         }
 
-        PositionBelowAnchor(anchor);
+        _scrollOffset = 0;
+        _thumbnailTimer.Stop();
+        PreparePlacement(anchor, hostWindow);
+        ApplyTargetPosition();
 
         if (!Visible)
         {
             Show();
+            Invalidate(true);
+            Update();
         }
+
+        // 跨显示器时系统会重算缩放，按当前 DPI 重新落定布局并校正位置。
+        ApplyLayoutMetrics();
+        RecalculateTargetPosition();
+        ApplyTargetPosition();
 
         ForceForeground(_windowHandle);
 
         NativeMethods.SetWindowPos(Handle, NativeMethods.HWND_TOPMOST, 0, 0, 0, 0,
             NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
 
-        if (_thumbnails.Count > 0 && _thumbnails.Count != _windows.Count)
+        if (_thumbnails.Count != _windows.Count || _thumbnails.Contains(IntPtr.Zero))
         {
             RegisterThumbnails();
         }
+        else
+        {
+            SetThumbnailsVisible(true);
+        }
 
+        NativeMethods.DwmFlush();
         UpdateThumbnailProperties();
     }
 
@@ -180,7 +208,7 @@ internal sealed class ExplorerSwitcherForm : Form
     /// </summary>
     public void MoveNext()
     {
-        SelectTile(_selectedIndex + 1);
+        SelectTileWrapped(_selectedIndex + 1);
     }
 
     /// <summary>
@@ -226,7 +254,21 @@ internal sealed class ExplorerSwitcherForm : Form
 
     private void HideAll(bool restoreForeground)
     {
+        // 保留缩略图句柄，仅切换可见性并等待 DWM 完成合成，避免快速切换时反复注册产生残影。
+        SetThumbnailsVisible(false);
+        NativeMethods.DwmFlush();
+        Invalidate(true);
+        Update();
         Hide();
+
+        // 延迟释放：缓存期内再次弹出可直接复用，超时才真正注销缩略图。
+        _thumbnailTimer.Stop();
+        _thumbnailTimer.Start();
+
+        foreach (SwitcherTile tile in _tiles)
+        {
+            tile.ResetPressed();
+        }
 
         if (restoreForeground && _previousForeground != IntPtr.Zero && NativeMethods.IsWindow(_previousForeground))
         {
@@ -239,6 +281,18 @@ internal sealed class ExplorerSwitcherForm : Form
     #endregion
 
     #region 私有方法
+
+    private void OnThumbnailTimerTick(object? sender, EventArgs e)
+    {
+        _thumbnailTimer.Stop();
+
+        if (Visible)
+        {
+            return;
+        }
+
+        UnregisterThumbnails();
+    }
 
     private void RegisterThumbnails()
     {
@@ -280,12 +334,41 @@ internal sealed class ExplorerSwitcherForm : Form
         _thumbnails.Clear();
     }
 
+    /// <summary>
+    /// 统一设置所有缩略图的可见性。
+    /// </summary>
+    /// <param name="visible">是否可见。</param>
+    private void SetThumbnailsVisible(bool visible)
+    {
+        if (!IsHandleCreated)
+        {
+            return;
+        }
+
+        NativeMethods.DWM_THUMBNAIL_PROPERTIES properties = new NativeMethods.DWM_THUMBNAIL_PROPERTIES
+        {
+            DwFlags = NativeMethods.DWM_TNP_VISIBLE,
+            FVisible = visible
+        };
+
+        foreach (IntPtr thumbnail in _thumbnails)
+        {
+            if (thumbnail != IntPtr.Zero)
+            {
+                NativeMethods.DwmUpdateThumbnailProperties(thumbnail, ref properties);
+            }
+        }
+    }
+
     private void UpdateThumbnailProperties()
     {
         if (!IsHandleCreated)
         {
             return;
         }
+
+        Point clientOrigin = PointToScreen(Point.Empty);
+        Rectangle viewport = GetViewportRect(clientOrigin);
 
         for (int index = 0; index < _thumbnails.Count && index < _tiles.Count; index++)
         {
@@ -297,83 +380,377 @@ internal sealed class ExplorerSwitcherForm : Form
             }
 
             SwitcherTile tile = _tiles[index];
-            Point origin = PointToClient(tile.PointToScreen(new Point(8, PreviewTop)));
-            int width = tile.Width - 16;
-            bool visible = origin.X < ClientSize.Width && origin.Y < ClientSize.Height &&
-                           origin.X + width > 0 && origin.Y + PreviewHeight > 0;
+            Point topLeft = tile.PointToScreen(new Point(8, PreviewTop));
+            Point bottomRight = tile.PointToScreen(new Point(tile.Width - 8, PreviewTop + PreviewHeight));
+            int left = topLeft.X - clientOrigin.X;
+            int top = topLeft.Y - clientOrigin.Y;
+            int width = bottomRight.X - topLeft.X;
+            int height = bottomRight.Y - topLeft.Y;
 
             NativeMethods.DWM_THUMBNAIL_PROPERTIES properties = new NativeMethods.DWM_THUMBNAIL_PROPERTIES
             {
                 DwFlags = NativeMethods.DWM_TNP_RECTDESTINATION | NativeMethods.DWM_TNP_VISIBLE,
                 RcDestination = new NativeMethods.RECT
                 {
-                    Left = origin.X,
-                    Top = origin.Y,
-                    Right = origin.X + width,
-                    Bottom = origin.Y + PreviewHeight
+                    Left = left,
+                    Top = top,
+                    Right = left + width,
+                    Bottom = top + height
                 },
                 Opacity = 255,
-                FVisible = visible,
+                FVisible = viewport.Contains(new Rectangle(left, top, width, height)),
                 FSourceClientAreaOnly = false
             };
             NativeMethods.DwmUpdateThumbnailProperties(thumbnail, ref properties);
         }
     }
 
-    private void OnTilePanelScroll(object? sender, ScrollEventArgs e)
+    /// <summary>
+    /// 获取卡片可视区域在客户区内的物理像素矩形。
+    /// </summary>
+    /// <param name="clientOrigin">窗口客户区原点的屏幕坐标。</param>
+    /// <returns>可视区域的物理像素矩形。</returns>
+    private Rectangle GetViewportRect(Point clientOrigin)
     {
+        Point panelOrigin = _tilePanel.PointToScreen(Point.Empty);
+        Point panelBottomRight = _tilePanel.PointToScreen(new Point(_tilePanel.Width, _tilePanel.Height));
+
+        return new Rectangle(
+            panelOrigin.X - clientOrigin.X,
+            panelOrigin.Y - clientOrigin.Y,
+            panelBottomRight.X - panelOrigin.X,
+            panelBottomRight.Y - panelOrigin.Y);
+    }
+
+    private void OnScrollBarValueChanged(object? sender, EventArgs e)
+    {
+        _scrollOffset = _scrollBar.Value;
+        PositionTiles();
         UpdateThumbnailProperties();
     }
 
-    private void BuildLayout()
+    private void BuildLayout(int visibleRows)
     {
         SuspendLayout();
 
-        Rectangle area = Screen.FromPoint(Cursor.Position).WorkingArea;
         int count = _windows.Count;
         _columns = count <= 2 ? count : count <= 4 ? 2 : count <= 9 ? 3 : 4;
         _rows = (count + _columns - 1) / _columns;
-        int visibleRows = Math.Min(_rows, 4);
+        _visibleRows = Math.Clamp(visibleRows, MinVisibleRows, Math.Max(MinVisibleRows, _rows));
 
-        int scrollbarWidth = _rows > visibleRows ? SystemInformation.VerticalScrollBarWidth : 0;
-        int maxWidth = area.Width - 40;
-        int naturalWidth = OuterPadX * 2 + _columns * TileWidth + (_columns - 1) * TileGap + scrollbarWidth;
-
-        if (naturalWidth > maxWidth)
+        foreach (SwitcherTile tile in _tiles)
         {
-            _tileWidth = Math.Max(120, (maxWidth - OuterPadX * 2 - (_columns - 1) * TileGap - scrollbarWidth) / _columns);
+            _tilePanel.Controls.Remove(tile);
+            tile.Dispose();
         }
 
-        int width = OuterPadX * 2 + _columns * _tileWidth + (_columns - 1) * TileGap + scrollbarWidth;
-        width = Math.Max(width, 560);
-
-        ClientSize = new Size(
-            width,
-            OuterPadY * 2 + HeaderHeight + visibleRows * TileHeight + (visibleRows - 1) * TileGap + FooterHeight);
-
-        _tilePanel.Location = new Point(0, OuterPadY + HeaderHeight);
-        _tilePanel.Size = new Size(ClientSize.Width - scrollbarWidth, visibleRows * TileHeight + (visibleRows - 1) * TileGap);
-        _tilePanel.BackColor = PanelColor;
-        _tilePanel.AutoScroll = true;
+        _tiles.Clear();
+        _selectedIndex = -1;
 
         for (int index = 0; index < count; index++)
         {
-            int column = index % _columns;
-            int row = index / _columns;
-            int x = OuterPadX + column * (_tileWidth + TileGap);
-            int y = row * (TileHeight + TileGap);
-
-            SwitcherTile tile = new SwitcherTile(this, _windows[index], index)
-            {
-                Location = new Point(x, y),
-                Size = new Size(_tileWidth, TileHeight)
-            };
+            SwitcherTile tile = new SwitcherTile(this, _windows[index], index);
             _tiles.Add(tile);
             _tilePanel.Controls.Add(tile);
         }
 
         ResumeLayout(false);
+        ApplyLayoutMetrics();
         SelectTile(0);
+    }
+
+    /// <summary>
+    /// 按当前行数与卡片宽度重新计算窗口尺寸及各区域几何位置。
+    /// </summary>
+    private void ApplyLayoutMetrics()
+    {
+        bool scrollable = _rows > _visibleRows;
+        int scrollbarSpace = scrollable ? ScrollBarWidth + 1 : 0;
+
+Rectangle workArea = _placement.WorkArea.IsEmpty
+            ? GetWorkArea(new Rectangle(Cursor.Position, Size.Empty))
+            : _placement.WorkArea;
+        int maxWidth = workArea.Width - 40;
+        _tileWidth = TileWidth;
+
+        int naturalWidth = OuterPadX * 2 + _columns * TileWidth + (_columns - 1) * TileGap + scrollbarSpace;
+
+        if (naturalWidth > maxWidth)
+        {
+            _tileWidth = Math.Max(120, (maxWidth - OuterPadX * 2 - (_columns - 1) * TileGap - scrollbarSpace) / _columns);
+        }
+
+        int width = OuterPadX * 2 + _columns * _tileWidth + (_columns - 1) * TileGap + scrollbarSpace;
+        width = Math.Max(width, MeasureFooterWidth() + 40);
+
+        int panelHeight = _visibleRows * TileHeight + (_visibleRows - 1) * TileGap;
+
+        ClientSize = new Size(
+            width,
+            OuterPadY * 2 + HeaderHeight + panelHeight + FooterHeight);
+
+        _tilePanel.Location = new Point(0, OuterPadY + HeaderHeight);
+        _tilePanel.Size = new Size(ClientSize.Width - scrollbarSpace, panelHeight);
+        _tilePanel.BackColor = PanelColor;
+
+        _scrollBar.Visible = scrollable;
+        _scrollBar.Step = TileHeight + TileGap;
+        _scrollBar.Location = new Point(ClientSize.Width - ScrollBarWidth - 1, _tilePanel.Top);
+        _scrollBar.Size = new Size(ScrollBarWidth, panelHeight);
+
+        foreach (SwitcherTile tile in _tiles)
+        {
+            tile.Size = new Size(_tileWidth, TileHeight);
+        }
+
+        ApplyTilePositions();
+    }
+
+    /// <summary>
+    /// 测量底部第一行提示所需的宽度，用作窗口宽度下限。
+    /// </summary>
+    /// <returns>提示文字占用的像素宽度。</returns>
+    private int MeasureFooterWidth()
+    {
+        using Bitmap bitmap = new Bitmap(1, 1);
+        using Graphics graphics = Graphics.FromImage(bitmap);
+
+        int width = 0;
+
+        foreach ((string text, bool isKey) in FooterFirstRow)
+        {
+            width += (int)graphics.MeasureString(text, _hintFont).Width + (isKey ? 17 : 10);
+        }
+
+        return width;
+    }
+
+    private void ApplyTilePositions()
+    {
+        int contentHeight = _rows * TileHeight + (_rows - 1) * TileGap;
+        int maxOffset = Math.Max(0, contentHeight - _tilePanel.Height);
+
+        _scrollBar.SetRange(maxOffset, _tilePanel.Height, _scrollOffset);
+        _scrollOffset = _scrollBar.Value;
+        PositionTiles();
+    }
+
+    /// <summary>
+    /// 按当前滚动偏移量摆放所有卡片。
+    /// </summary>
+    private void PositionTiles()
+    {
+        int rowStep = TileHeight + TileGap;
+
+        for (int index = 0; index < _tiles.Count; index++)
+        {
+            int column = index % _columns;
+            int row = index / _columns;
+            int x = OuterPadX + column * (_tileWidth + TileGap);
+            int y = row * rowStep - _scrollOffset;
+
+            _tiles[index].Location = new Point(x, y);
+        }
+    }
+
+    /// <summary>
+    /// 根据锚点位置计算可见行数与目标屏幕坐标，全部使用物理像素。
+    /// </summary>
+    /// <param name="anchor">按钮的屏幕矩形，为空时居中显示。</param>
+    /// <param name="hostWindow">按钮所属窗口句柄，用于确定目标显示器的缩放比例。</param>
+    private void PreparePlacement(Rectangle anchor, IntPtr hostWindow)
+    {
+        float scale = GetScale(hostWindow);
+        int chrome = OuterPadY * 2 + HeaderHeight + FooterHeight;
+        int rowStep = TileHeight + TileGap;
+
+        if (anchor.IsEmpty)
+        {
+            NativeMethods.GetCursorPos(out NativeMethods.POINT cursor);
+            Rectangle cursorArea = GetWorkArea(new Rectangle(cursor.X, cursor.Y, 1, 1));
+            _placement = new PlacementContext(Rectangle.Empty, cursorArea, false, scale);
+
+            int fitRows = FitRows(cursorArea.Height - AnchorGap * 2, scale, chrome, rowStep);
+            BuildLayoutForPlacement(Math.Clamp(fitRows, MinVisibleRows, MaxVisibleRows));
+            RecalculateTargetPosition();
+
+            return;
+        }
+
+        Rectangle workArea = GetWorkArea(anchor);
+        int belowSpace = workArea.Bottom - (anchor.Bottom + AnchorGap);
+        int aboveSpace = anchor.Top - workArea.Top - AnchorGap;
+        int belowRows = FitRows(belowSpace, scale, chrome, rowStep);
+        int aboveRows = FitRows(aboveSpace, scale, chrome, rowStep);
+
+        int visibleRows;
+        bool placeAbove;
+
+        if (belowRows >= MinVisibleRows)
+        {
+            visibleRows = belowRows;
+            placeAbove = false;
+        }
+        else if (aboveRows >= MinVisibleRows)
+        {
+            visibleRows = aboveRows;
+            placeAbove = true;
+        }
+        else
+        {
+            visibleRows = MinVisibleRows;
+            placeAbove = false;
+        }
+
+        visibleRows = Math.Clamp(visibleRows, MinVisibleRows, Math.Min(MaxVisibleRows, Math.Max(MinVisibleRows, _rows)));
+
+        _placement = new PlacementContext(anchor, workArea, placeAbove, scale);
+        BuildLayoutForPlacement(visibleRows);
+        RecalculateTargetPosition();
+    }
+
+    /// <summary>
+    /// 按放置结果决定可见行数，必要时重建卡片。
+    /// </summary>
+    /// <param name="visibleRows">期望的可见行数，为零时沿用当前行数。</param>
+    private void BuildLayoutForPlacement(int visibleRows = 0)
+    {
+        if (visibleRows <= 0)
+        {
+            visibleRows = _visibleRows;
+        }
+
+        if (visibleRows != _visibleRows)
+        {
+            BuildLayout(visibleRows);
+        }
+    }
+
+    /// <summary>
+    /// 依据窗口的实际物理尺寸重新计算目标屏幕坐标。
+    /// </summary>
+    private void RecalculateTargetPosition()
+    {
+        Size physicalSize = GetPhysicalSize();
+        Rectangle workArea = _placement.WorkArea;
+
+        if (_placement.Anchor.IsEmpty)
+        {
+            int centeredLeft = workArea.Left + (workArea.Width - physicalSize.Width) / 2;
+            int centeredTop = workArea.Top + (workArea.Height - physicalSize.Height) / 2;
+            _targetPosition = new Rectangle(centeredLeft, centeredTop, 0, 0);
+
+            return;
+        }
+
+        Rectangle anchor = _placement.Anchor;
+        int left = anchor.Left + (anchor.Width - physicalSize.Width) / 2;
+        int top = _placement.PlaceAbove
+            ? anchor.Top - AnchorGap - physicalSize.Height
+            : anchor.Bottom + AnchorGap;
+
+        left = Math.Clamp(left, workArea.Left, Math.Max(workArea.Left, workArea.Right - physicalSize.Width));
+        top = Math.Clamp(top, workArea.Top, Math.Max(workArea.Top, workArea.Bottom - physicalSize.Height));
+
+        _targetPosition = new Rectangle(left, top, 0, 0);
+    }
+
+    /// <summary>
+    /// 获取切换器当前的物理尺寸。
+    /// </summary>
+    /// <returns>物理像素尺寸。</returns>
+    private Size GetPhysicalSize()
+    {
+        if (IsHandleCreated && NativeMethods.GetWindowRect(_windowHandle, out NativeMethods.RECT rect))
+        {
+            return new Size(rect.Right - rect.Left, rect.Bottom - rect.Top);
+        }
+
+        return new Size(
+            (int)Math.Round(Width * _placement.Scale),
+            (int)Math.Round(Height * _placement.Scale));
+    }
+
+    private void ApplyTargetPosition()
+    {
+        if (!IsHandleCreated)
+        {
+            return;
+        }
+
+        NativeMethods.SetWindowPos(_windowHandle, NativeMethods.HWND_TOPMOST,
+            _targetPosition.Left, _targetPosition.Top, 0, 0,
+            NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOACTIVATE);
+    }
+
+    /// <summary>
+    /// 计算指定物理空间内可容纳的卡片行数。
+    /// </summary>
+    /// <param name="space">可用物理像素高度。</param>
+    /// <param name="scale">目标显示器的缩放比例。</param>
+    /// <param name="chrome">除卡片外的固定逻辑高度。</param>
+    /// <param name="rowStep">单行卡片占用的逻辑高度。</param>
+    /// <returns>可容纳的行数，可能为负数。</returns>
+    private static int FitRows(int space, float scale, int chrome, int rowStep)
+    {
+        if (space <= 0)
+        {
+            return -1;
+        }
+
+        float logicalSpace = space / Math.Max(0.1f, scale);
+        return (int)Math.Floor((logicalSpace - chrome) / rowStep);
+    }
+
+    /// <summary>
+    /// 获取指定物理矩形所在显示器的工作区。
+    /// </summary>
+    /// <param name="rect">物理屏幕矩形。</param>
+    /// <returns>工作区的物理像素矩形。</returns>
+    private static Rectangle GetWorkArea(Rectangle rect)
+    {
+        NativeMethods.RECT native = new NativeMethods.RECT
+        {
+            Left = rect.Left,
+            Top = rect.Top,
+            Right = rect.Right,
+            Bottom = rect.Bottom
+        };
+
+        IntPtr monitor = NativeMethods.MonitorFromRect(native, NativeMethods.MONITOR_DEFAULTTONEAREST);
+
+        if (monitor != IntPtr.Zero)
+        {
+            NativeMethods.MONITORINFO info = new NativeMethods.MONITORINFO
+            {
+                CbSize = Marshal.SizeOf<NativeMethods.MONITORINFO>()
+            };
+
+            if (NativeMethods.GetMonitorInfo(monitor, ref info))
+            {
+                return new Rectangle(
+                    info.RcWork.Left,
+                    info.RcWork.Top,
+                    info.RcWork.Right - info.RcWork.Left,
+                    info.RcWork.Bottom - info.RcWork.Top);
+            }
+        }
+
+        return Screen.FromRectangle(rect).WorkingArea;
+    }
+
+    /// <summary>
+    /// 获取目标显示器的缩放比例。
+    /// </summary>
+    /// <param name="hostWindow">参考窗口句柄，为空时使用系统缩放比例。</param>
+    /// <returns>相对 96 DPI 的缩放比例。</returns>
+    private static float GetScale(IntPtr hostWindow)
+    {
+        uint dpi = hostWindow != IntPtr.Zero
+            ? NativeMethods.GetDpiForWindow(hostWindow)
+            : NativeMethods.GetDpiForSystem();
+
+        return dpi <= 0 ? 1f : dpi / 96f;
     }
 
     private void SelectTile(int index)
@@ -383,13 +760,10 @@ internal sealed class ExplorerSwitcherForm : Form
             return;
         }
 
-        if (index < 0)
+        // 方向键导航不循环：越界时保持当前选中项。
+        if (index < 0 || index >= _tiles.Count)
         {
-            index = _tiles.Count - 1;
-        }
-        else if (index >= _tiles.Count)
-        {
-            index = 0;
+            return;
         }
 
         if (index == _selectedIndex)
@@ -406,6 +780,61 @@ internal sealed class ExplorerSwitcherForm : Form
         _selectedIndex = index;
         _tiles[_selectedIndex].IsSelected = true;
         _tiles[_selectedIndex].Invalidate();
+        EnsureTileVisible(index);
+    }
+
+    /// <summary>
+    /// 以循环方式移动选中项，供 Tab 与 Ctrl+Tab 导航使用。
+    /// </summary>
+    /// <param name="index">目标索引，越界时回绕到另一端。</param>
+    private void SelectTileWrapped(int index)
+    {
+        if (_tiles.Count == 0)
+        {
+            return;
+        }
+
+        if (index < 0)
+        {
+            index = _tiles.Count - 1;
+        }
+        else if (index >= _tiles.Count)
+        {
+            index = 0;
+        }
+
+        SelectTile(index);
+    }
+
+    /// <summary>
+    /// 若选中卡片不在可视行内，则滚动到包含该卡片的一页。
+    /// </summary>
+    /// <param name="index">卡片索引。</param>
+    private void EnsureTileVisible(int index)
+    {
+        if (_rows <= _visibleRows)
+        {
+            return;
+        }
+
+        int rowStep = TileHeight + TileGap;
+        int row = index / _columns;
+        int firstRow = _scrollOffset / rowStep;
+        int lastRow = firstRow + _visibleRows - 1;
+
+        if (row < firstRow)
+        {
+            SetScrollOffset(row * rowStep);
+        }
+        else if (row > lastRow)
+        {
+            SetScrollOffset((row - _visibleRows + 1) * rowStep);
+        }
+    }
+
+    private void SetScrollOffset(int offset)
+    {
+        _scrollBar.Value = offset;
     }
 
     private static Region CreateRoundedRegion(int width, int height, float radius)
@@ -447,7 +876,6 @@ internal sealed class ExplorerSwitcherForm : Form
     {
         Bitmap? folderIcon = null;
         Dictionary<IntPtr, Bitmap>? icons = null;
-        List<IntPtr>? thumbnails = null;
 
         try
         {
@@ -464,23 +892,15 @@ internal sealed class ExplorerSwitcherForm : Form
             }
 
             icons = ExplorerIconResolver.Resolve(windows, folderIcon);
-
-            if (_loadCancellation.IsCancellationRequested)
-            {
-                return;
-            }
-
-            thumbnails = RegisterThumbnailHandles(_windowHandle, windows);
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
-            // 外壳图标或缩略图注册失败时沿用占位内容，切换器仍可正常显示。
+            // 外壳图标解析失败时沿用占位内容，切换器仍可正常显示。
         }
 
         if (_loadCancellation.IsCancellationRequested)
         {
             DisposeIconSet(folderIcon, icons);
-            ReleaseThumbnails(thumbnails);
 
             return;
         }
@@ -488,48 +908,7 @@ internal sealed class ExplorerSwitcherForm : Form
         _pendingFolderIcon = folderIcon;
         _pendingIcons = icons;
         _pendingWindows = windows;
-        _pendingThumbnails = thumbnails;
         _loadReady = true;
-    }
-
-    private static List<IntPtr> RegisterThumbnailHandles(IntPtr destination, IReadOnlyList<ExplorerWindow> windows)
-    {
-        List<IntPtr> thumbnails = new List<IntPtr>();
-
-        foreach (ExplorerWindow window in windows)
-        {
-            IntPtr thumbnail = IntPtr.Zero;
-
-            if (NativeMethods.IsWindow(window.Handle) &&
-                NativeMethods.DwmRegisterThumbnail(destination, window.Handle, out thumbnail) == 0)
-            {
-                thumbnails.Add(thumbnail);
-            }
-            else
-            {
-                thumbnails.Add(IntPtr.Zero);
-            }
-        }
-
-        return thumbnails;
-    }
-
-    private static void ReleaseThumbnails(List<IntPtr>? thumbnails)
-    {
-        if (thumbnails is null)
-        {
-            return;
-        }
-
-        foreach (IntPtr thumbnail in thumbnails)
-        {
-            if (thumbnail != IntPtr.Zero)
-            {
-                NativeMethods.DwmUnregisterThumbnail(thumbnail);
-            }
-        }
-
-        thumbnails.Clear();
     }
 
     private void OnLoadTimerTick(object? sender, EventArgs e)
@@ -555,13 +934,9 @@ internal sealed class ExplorerSwitcherForm : Form
 
     private void ApplyLoadedIcons(Bitmap? folderIcon, Dictionary<IntPtr, Bitmap>? icons, IReadOnlyList<ExplorerWindow>? windows)
     {
-        List<IntPtr>? thumbnails = _pendingThumbnails;
-        _pendingThumbnails = null;
-
         if (folderIcon is null || icons is null || !ReferenceEquals(_windows, windows))
         {
             DisposeIconSet(folderIcon, icons);
-            ReleaseThumbnails(thumbnails);
 
             return;
         }
@@ -585,15 +960,6 @@ internal sealed class ExplorerSwitcherForm : Form
         {
             tile.Invalidate();
         }
-
-        UnregisterThumbnails();
-
-        if (thumbnails is not null)
-        {
-            _thumbnails.AddRange(thumbnails);
-        }
-
-        UpdateThumbnailProperties();
     }
 
     private static void DisposeIconSet(Bitmap? folderIcon, Dictionary<IntPtr, Bitmap>? icons)
@@ -617,15 +983,12 @@ internal sealed class ExplorerSwitcherForm : Form
     {
         Bitmap? folderIcon = _pendingFolderIcon;
         Dictionary<IntPtr, Bitmap>? icons = _pendingIcons;
-        List<IntPtr>? thumbnails = _pendingThumbnails;
 
         _pendingFolderIcon = null;
         _pendingIcons = null;
         _pendingWindows = null;
-        _pendingThumbnails = null;
 
         DisposeIconSet(folderIcon, icons);
-        ReleaseThumbnails(thumbnails);
     }
 
     private static Bitmap GetFolderIcon()
@@ -710,13 +1073,15 @@ internal sealed class ExplorerSwitcherForm : Form
             return;
         }
 
+        // 先隐藏并清屏，再激活目标窗口，避免切换器以 topmost 姿态在目标窗口上多留一帧。
+        HideAll(false);
+
         if (NativeMethods.IsIconic(handle))
         {
             NativeMethods.ShowWindow(handle, NativeMethods.SW_RESTORE);
         }
 
         ForceForeground(handle);
-        HideAll(false);
     }
 
     private void CloseWindow(IntPtr handle)
@@ -729,34 +1094,6 @@ internal sealed class ExplorerSwitcherForm : Form
         HideAll();
     }
 
-    private void PositionBelowAnchor(Rectangle anchor)
-    {
-        Rectangle area = Screen.FromRectangle(anchor.IsEmpty ? new Rectangle(Cursor.Position, Size.Empty) : anchor).WorkingArea;
-
-        if (anchor.IsEmpty)
-        {
-            Location = new Point(
-                area.Left + (area.Width - Width) / 2,
-                area.Top + (area.Height - Height) / 2);
-
-            return;
-        }
-
-        const int gap = 8;
-        int left = anchor.Left + (anchor.Width - Width) / 2;
-        int top = anchor.Bottom + gap;
-
-        if (top + Height > area.Bottom)
-        {
-            top = anchor.Top - Height - gap;
-        }
-
-        left = Math.Clamp(left, area.Left, Math.Max(area.Left, area.Right - Width));
-        top = Math.Clamp(top, area.Top, Math.Max(area.Top, area.Bottom - Height));
-
-        Location = new Point(left, top);
-    }
-
     #endregion
 
     #region 嵌套类型
@@ -767,6 +1104,7 @@ internal sealed class ExplorerSwitcherForm : Form
         private readonly ExplorerWindow _window;
         private readonly int _index;
         private readonly CloseButton _close;
+        private bool _pressed;
 
         public SwitcherTile(ExplorerSwitcherForm owner, ExplorerWindow window, int index)
         {
@@ -792,6 +1130,20 @@ internal sealed class ExplorerSwitcherForm : Form
         [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
         public bool IsSelected { get; set; }
 
+        /// <summary>
+        /// 清除按下状态，避免切换器隐藏期间鼠标释放事件丢失导致下次显示时残留。
+        /// </summary>
+        public void ResetPressed()
+        {
+            if (!_pressed)
+            {
+                return;
+            }
+
+            _pressed = false;
+            Invalidate();
+        }
+
         protected override void OnLayout(LayoutEventArgs e)
         {
             base.OnLayout(e);
@@ -801,7 +1153,22 @@ internal sealed class ExplorerSwitcherForm : Form
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            e.Graphics.Clear(IsSelected ? TileHoverColor : TileColor);
+            Color background;
+
+            if (_pressed)
+            {
+                background = TilePressedColor;
+            }
+            else if (IsSelected)
+            {
+                background = TileHoverColor;
+            }
+            else
+            {
+                background = TileColor;
+            }
+
+            e.Graphics.Clear(background);
 
             using (Pen border = new Pen(IsSelected ? FocusColor : PanelBorderColor, 2f))
             {
@@ -819,9 +1186,54 @@ internal sealed class ExplorerSwitcherForm : Form
             using (Brush text = new SolidBrush(TextColor))
             {
                 e.Graphics.DrawString(_window.Title, _owner._tileFont, text, new Rectangle(28, 7, Width - 56, 22));
+
+                string number = (_index + 1).ToString();
+                SizeF numberSize = e.Graphics.MeasureString(number, _owner._tileFont);
+                float x = (Width - numberSize.Width) / 2f;
+                float y = PreviewTop + PreviewHeight + 4f;
+                e.Graphics.DrawString(number, _owner._tileFont, text, x, y);
             }
 
             _close.Visible = IsSelected;
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+
+            if (e.Button != MouseButtons.Left)
+            {
+                return;
+            }
+
+            _pressed = true;
+            Capture = true;
+            Invalidate();
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+
+            if (!_pressed)
+            {
+                return;
+            }
+
+            _pressed = false;
+            Capture = false;
+            Invalidate();
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+
+            if (_pressed)
+            {
+                _pressed = false;
+                Invalidate();
+            }
         }
 
         protected override void OnMouseEnter(EventArgs e)
@@ -830,12 +1242,14 @@ internal sealed class ExplorerSwitcherForm : Form
             Invalidate();
         }
 
-        protected override void OnMouseLeave(EventArgs e)
+        protected override void OnMouseWheel(MouseEventArgs e)
         {
-            base.OnMouseLeave(e);
-            Invalidate();
+            base.OnMouseWheel(e);
+            _owner.ScrollByWheel(e.Delta);
         }
     }
+
+    private readonly record struct PlacementContext(Rectangle Anchor, Rectangle WorkArea, bool PlaceAbove, float Scale);
 
     private sealed class CloseButton : Button
     {
@@ -895,7 +1309,7 @@ internal sealed class ExplorerSwitcherForm : Form
     private void DrawFooter(Graphics graphics)
     {
         int top = Height - FooterHeight + 6;
-        DrawFooterRow(graphics, top, ("Tab", true), ("切换焦点", false), ("shift+tab", true), ("反向切换", false), ("Enter", true), ("切换窗口", false));
+        DrawFooterRow(graphics, top, FooterFirstRow);
         DrawFooterRow(graphics, top + 22, ("Esc", true), ("关闭", false));
         DrawFooterRow(graphics, top + 44, ("点击空白区域关闭", false));
     }
@@ -949,6 +1363,28 @@ internal sealed class ExplorerSwitcherForm : Form
         x += (int)graphics.MeasureString(text, _hintFont).Width + 10;
     }
 
+    protected override void OnMouseWheel(MouseEventArgs e)
+    {
+        base.OnMouseWheel(e);
+        ScrollByWheel(e.Delta);
+    }
+
+    private void OnTilePanelMouseWheel(object? sender, MouseEventArgs e)
+    {
+        ScrollByWheel(e.Delta);
+    }
+
+    private void ScrollByWheel(int delta)
+    {
+        if (_rows <= _visibleRows || delta == 0)
+        {
+            return;
+        }
+
+        int direction = delta > 0 ? -1 : 1;
+        _scrollBar.ScrollBy(direction * (TileHeight + TileGap));
+    }
+
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
         // Ctrl+Tab 由全局键盘钩子统一处理，避免与导航会话重复移动选中项。
@@ -957,16 +1393,44 @@ internal sealed class ExplorerSwitcherForm : Form
             return true;
         }
 
-        if (keyData == Keys.Tab || keyData == Keys.Right)
+        if (keyData == Keys.Tab)
+        {
+            SelectTileWrapped(_selectedIndex + 1);
+
+            return true;
+        }
+
+        if (keyData == (Keys.Tab | Keys.Shift))
+        {
+            SelectTileWrapped(_selectedIndex - 1);
+
+            return true;
+        }
+
+        if (keyData == Keys.Right)
         {
             SelectTile(_selectedIndex + 1);
 
             return true;
         }
 
-        if (keyData == (Keys.Tab | Keys.Shift) || keyData == Keys.Left)
+        if (keyData == Keys.Left)
         {
             SelectTile(_selectedIndex - 1);
+
+            return true;
+        }
+
+        if (keyData == Keys.Down)
+        {
+            SelectTile(_selectedIndex + _columns);
+
+            return true;
+        }
+
+        if (keyData == Keys.Up)
+        {
+            SelectTile(_selectedIndex - _columns);
 
             return true;
         }
@@ -1022,10 +1486,12 @@ internal sealed class ExplorerSwitcherForm : Form
                 }
             }
 
-            _loadTimer.Dispose();
-            _loadCancellation.Dispose();
-            DisposePendingIcons();
-            UnregisterThumbnails();
+_loadTimer.Dispose();
+        _thumbnailTimer.Stop();
+        _thumbnailTimer.Dispose();
+        _loadCancellation.Dispose();
+        DisposePendingIcons();
+        UnregisterThumbnails();
 
             foreach (Bitmap icon in _icons.Values)
             {

@@ -26,12 +26,12 @@ internal sealed class HotZoneManager : IDisposable
     private readonly Dictionary<IntPtr, Rectangle> _pinPlacements = new Dictionary<IntPtr, Rectangle>();
     private readonly object _placementSync = new object();
     private readonly System.Windows.Forms.Timer _timer = new System.Windows.Forms.Timer();
-    private readonly Action<Rectangle> _onClick;
+    private readonly Action<Rectangle, IntPtr> _onClick;
     private readonly uint _appProcessId;
     private IntPtr _activeHandle;
     private bool _disposed;
 
-    public HotZoneManager(Action<Rectangle> onClick)
+    public HotZoneManager(Action<Rectangle, IntPtr> onClick)
     {
         _onClick = onClick;
         _appProcessId = (uint)System.Diagnostics.Process.GetCurrentProcess().Id;

@@ -87,7 +87,7 @@ internal sealed class TrayAppContext : ApplicationContext
         _engine.AddAction(_navigation);
         _engine.AddAction(new ExplorerSwitcherAction(
             _navigation.PlaySwitchSound,
-            () => ShowSwitcher(Rectangle.Empty),
+            () => ShowSwitcher(Rectangle.Empty, IntPtr.Zero),
             () => _switcherVisible));
         _engine.MouseAngleChanged += OnMouseAngleChanged;
         _engine.MouseButtonDown += OnMouseButtonDown;
@@ -317,7 +317,7 @@ internal sealed class TrayAppContext : ApplicationContext
     {
         if (!_switcherVisible)
         {
-            ShowSwitcherCore(Rectangle.Empty);
+            ShowSwitcherCore(Rectangle.Empty, IntPtr.Zero);
         }
         else
         {
@@ -387,7 +387,7 @@ internal sealed class TrayAppContext : ApplicationContext
         {
             if (hit.Kind == HotZoneKind.Switcher)
             {
-                ShowSwitcher(hit.Placement);
+                ShowSwitcher(hit.Placement, hit.WindowHandle);
             }
             else
             {
@@ -425,7 +425,7 @@ internal sealed class TrayAppContext : ApplicationContext
         }
     }
 
-    private void ShowSwitcher(Rectangle anchor)
+    private void ShowSwitcher(Rectangle anchor, IntPtr hostWindow)
     {
         if (_switcherVisible)
         {
@@ -436,11 +436,11 @@ internal sealed class TrayAppContext : ApplicationContext
 
         if (_marshalControl.IsHandleCreated)
         {
-            _marshalControl.BeginInvoke(new Action<Rectangle>(ShowSwitcherCore), anchor);
+            _marshalControl.BeginInvoke(new Action<Rectangle, IntPtr>(ShowSwitcherCore), anchor, hostWindow);
         }
         else
         {
-            ShowSwitcherCore(anchor);
+            ShowSwitcherCore(anchor, hostWindow);
         }
     }
 
@@ -456,7 +456,7 @@ internal sealed class TrayAppContext : ApplicationContext
         }
     }
 
-    private void ShowSwitcherCore(Rectangle anchor)
+    private void ShowSwitcherCore(Rectangle anchor, IntPtr hostWindow)
     {
         if (_switcherVisible)
         {
@@ -480,7 +480,7 @@ internal sealed class TrayAppContext : ApplicationContext
             _switcher.Update(_switcherWindows);
         }
 
-        _switcher.Present(anchor);
+        _switcher.Present(anchor, hostWindow);
         _switcherVisible = true;
     }
 

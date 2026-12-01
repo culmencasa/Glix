@@ -20,7 +20,7 @@ internal sealed class HotZoneForm : Form
     private static readonly Color Glyph = Color.FromArgb(20, 24, 32);
     private static readonly Color PinnedGlyph = Color.FromArgb(0, 122, 255);
 
-    private readonly Action<Rectangle> _onClick;
+    private readonly Action<Rectangle, IntPtr> _onClick;
     private readonly HotZoneKind _kind;
     private IntPtr _owner;
     private Rectangle _placement;
@@ -28,7 +28,7 @@ internal sealed class HotZoneForm : Form
     private bool _pinned;
     private bool _disposed;
 
-    public HotZoneForm(Action<Rectangle> onClick, HotZoneKind kind)
+    public HotZoneForm(Action<Rectangle, IntPtr> onClick, HotZoneKind kind)
     {
         _onClick = onClick;
         _kind = kind;
@@ -173,7 +173,7 @@ internal sealed class HotZoneForm : Form
 
     private void OnClick(object? sender, EventArgs e)
     {
-        _onClick(_placement);
+        _onClick(_placement, _owner);
     }
 
     protected override void Dispose(bool disposing)
